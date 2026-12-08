@@ -7,6 +7,16 @@
 /spec/reports/
 /tmp/
 
+# native extension
+/ext/trixer/Makefile
+/ext/trixer/mkmf.log
+/ext/trixer/*.o
+/ext/trixer/trixer_go.a
+/ext/trixer/trixer_go.h
+/ext/trixer/trixer_native.*
+!/ext/trixer/trixer_native.c
+/lib/trixer/trixer_native.*
+
 # rspec failure tracking
 .rspec_status
 .byebug_history

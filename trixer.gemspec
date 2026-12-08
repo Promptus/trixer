@@ -14,12 +14,14 @@ Gem::Specification.new do |spec|
   spec.homepage      = "https://github.com/Promptus/trixer"
   spec.license       = "MIT"
 
-  spec.files         = `git ls-files -z`.split("\x0").reject do |f|
-    f.match(%r{^(test|spec|features)/})
+  spec.files         = Dir.chdir(__dir__) do
+    Dir["lib/**/*.rb", "ext/trixer/*.{rb,c}", "ext/trixer/go/{go.mod,*.go}",
+        "exe/*", "README.md", "LICENSE.txt", "CODE_OF_CONDUCT.md"]
   end
   spec.bindir        = "exe"
   spec.executables   = spec.files.grep(%r{^exe/}) { |f| File.basename(f) }
   spec.require_paths = ["lib"]
+  spec.extensions    = ["ext/trixer/extconf.rb"]
 
   spec.add_development_dependency "rake", ">= 12.3.3"
   spec.add_development_dependency "rspec", "~> 3.0"

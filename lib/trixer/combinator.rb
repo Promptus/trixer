@@ -1,3 +1,6 @@
+require "set"
+require "trixer/matrix"
+
 module Trixer
   class Combinator
 
@@ -34,11 +37,8 @@ module Trixer
     end
       
     def calculate
-      @groups[2] = groups_of_two
-      if @size > 2
-        (3..matrix.size).each do |group_size|
-          break unless calculate_groups(group_size)
-        end
+      Native.run("groups", neighbours).each_with_index do |groups, index|
+        @groups[index + 2] = to_sets(groups)
       end
       @groups
     end
@@ -46,29 +46,25 @@ module Trixer
     def calculate_groups(group_size)
       previous_groups = @groups[group_size-1]
       return false if previous_groups.nil?
-      @groups[group_size] = Set[]
-      previous_groups.each do |group|
-        group.each_with_index do |node, i|
-          matrix[node].each_with_index do |is_linked, neighbour|
-            if is_linked == 1 && !group.include?(neighbour)
-              new_group = group.dup
-              new_group << neighbour
-              @groups[group_size] << new_group
-            end
-          end
-        end
-      end
+      groups = Native.run("expand", neighbours: neighbours, groups: previous_groups.map(&:to_a))
+      @groups[group_size] = to_sets(groups)
       true
     end
 
     def groups_of_two
-      groups = Set[]
-      for x in (0..@size-1)
-        for y in (x+1..@size-1)
-          groups << Set[x, y] if @matrix[x][y] == 1
-        end
+      to_sets(Native.run("pairs", neighbours))
+    end
+
+    private
+
+    def neighbours
+      matrix.map do |row|
+        row.each_index.select { |index| row[index] == 1 }
       end
-      groups
+    end
+
+    def to_sets(groups)
+      Set.new(groups.map { |group| Set.new(group) })
     end
   end
 end

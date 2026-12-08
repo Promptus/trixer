@@ -1,3 +1,5 @@
+require "trixer/combinator"
+
 module Trixer
   class Slotter
 
@@ -104,25 +106,23 @@ module Trixer
         @capacity_index[comb_capacity] ||= []
         @capacity_index[comb_capacity] << Set.new(comb)
       end
-      # sort from smaller combinations to bigger combinations
-      @capacity_index.each do |capacity, comb|
-        @capacity_index[capacity].sort! do |c1, c2|
-          if c1.size == c2.size
-            links1 = c1.inject(0) { |sum, place_id| sum += (linksize_index[place_id] || 0) }
-            links2 = c2.inject(0) { |sum, place_id| sum += (linksize_index[place_id] || 0) }
-            if links1 == links2
-              # same amount of links: sort by priority
-              c1prio = c1.map { |place_id| place_index[place_id].priority || 100_000 }.min
-              c2prio = c2.map { |place_id| place_index[place_id].priority || 100_000 }.min
-              c1prio <=> c2prio
-            else
-              # prioritize cominations with less links
-              links1 <=> links2
-            end
-          else
-            c1.size <=> c2.size
-          end
+      place_ids = place_index.keys
+      positions = place_ids.each_with_index.to_h
+      buckets = @capacity_index.values.map do |combinations|
+        combinations.map { |combination| combination.map { |id| positions.fetch(id) } }
+      end
+      weights = Native.run("group_weights", buckets: buckets, links: place_ids.map { |id| linksize_index[id] || 0 })
+      @capacity_index.keys.zip(weights).each do |capacity, group_weights|
+        ranked = @capacity_index.fetch(capacity).zip(group_weights)
+        ranked.sort! do |(first, first_weight), (second, second_weight)|
+          order = first_weight <=> second_weight
+          next order unless order.zero?
+
+          first_priority = first.map { |id| place_index[id].priority || 100_000 }.min
+          second_priority = second.map { |id| place_index[id].priority || 100_000 }.min
+          first_priority <=> second_priority
         end
+        @capacity_index[capacity] = ranked.map(&:first)
       end
       # make sure the capacity index keys are sorted correctly
       @capacity_index = @capacity_index.sort.to_h
@@ -154,82 +154,59 @@ module Trixer
       return :invalid_capacity if !booking.amount.is_a?(Integer) || booking.amount > max_capacity
 
       booking_slots = booking_slots(booking: booking, check_blocked: check_blocked)
+      error = booking_error(slot: booking.slot, amount: booking.amount, duration: booking.duration,
+                            booking_slots: booking_slots, check_limits: check_limits)
+      return error if error
 
-      # there is some slot that would be booked which is not available
-      # i.e. [1,2,3,5,6,7] & [3,4,5] = [3,5] => slot 4 is not available
-      # or   [1,2,3,4] & [3,4,5] = [3,4] => slot 5 is not available
-      return :slot_unavailable if (slots & booking_slots).size != booking.duration
+      assignment = assignments_for(amount: booking.amount, windows: [booking_slots],
+                                   place_restriction: place_restriction, result_limit: 1).first
+      return :no_combination_found unless assignment
+      return true if dry_run
 
-      # total limit reached
-      return :total_limit_reached if check_limits && limit && (total + booking.amount > limit)
-
-      slot = booking.slot
-
-      # slot limit reached
-      return :slot_limit_reached if check_limits && slot_limit && (@amount_index[slot] + booking.amount > slot_limit)
-
-      # not enough free slots for this booking
-      booking_slots.each do |bslot|
-        return :out_of_capacity if free_capacity_index[bslot] < booking.amount
+      combination = assignment.last
+      booking_slots.each do |slot|
+        @occupied_places_index[slot] = @occupied_places_index[slot] + combination
+        @free_capacity_index[slot] = total_slotcapacity - occupied_places_index[slot].sum { |id| place_index[id].capacity }
+        raise "free capacity is negative (#{@free_capacity_index[slot]}) at slot #{slot}" if @free_capacity_index[slot] < 0
       end
-
-      occupied_places = occupied_places_for(booking_slots: booking_slots)
-      capacity_index.each do |capacity, combinations|
-        next if capacity < booking.amount
-        combinations.each do |comb|
-          # skip place combination which contains an occupied place
-          next if (comb & occupied_places).any?
-
-          # skip if combination does not include desired place
-          next if place_restriction && place_restriction.any? && (comb & place_restriction).empty?
-
-          # don't add booking, just inform that it fits
-          return true if dry_run
-
-          # mark booking.duration-1 slots after the booked slot as occupied
-          # for example: duration 4 (1 hour)
-          # booking at 17:00:
-          # - three slots after are blocked (17:15, 17:30, 17:45) because a new booking
-          #   at that time would start while this booking is still active
-          booking_slots.each do |s|
-            @occupied_places_index[s] = @occupied_places_index[s] + comb
-            @free_capacity_index[s] = total_slotcapacity - occupied_places_index[s].sum { |id| place_index[id].capacity }
-            raise "free capacity is negative (#{@free_capacity_index[s]}) at slot #{s}" if @free_capacity_index[s] < 0
-          end
-          booking.places = comb
-          comb.each do |place_id|
-            @place_index[place_id].bookings ||= []
-            @place_index[place_id].bookings << booking
-            booking_slots.each do |s|
-              @booked_slots_index[place_id][s] = booking
-            end
-          end
-          @amount_index[slot] += booking.amount
-          @booking_index[booking.id] = booking
-          @booked_capacity += booking.duration * booking.amount
-          @total += booking.amount
-          @place_slot_data_index = nil
-          return true
+      booking.places = combination
+      combination.each do |place_id|
+        @place_index[place_id].bookings ||= []
+        @place_index[place_id].bookings << booking
+        booking_slots.each do |slot|
+          @booked_slots_index[place_id][slot] = booking
         end
       end
-      # booking does not fit into the given slot
-      return :no_combination_found
+      @amount_index[booking.slot] += booking.amount
+      @booking_index[booking.id] = booking
+      @booked_capacity += booking.duration * booking.amount
+      @total += booking.amount
+      @place_slot_data_index = nil
+      true
     end
 
     def open_slots(around_slot:, amount:, duration:, result_limit: nil, check_limits: true, place_restriction: nil)
       return [] if amount > max_capacity
       return [] if check_limits && slot_limit && amount > slot_limit
       return [] if check_limits && limit && amount > limit
+      return [] unless amount.is_a?(Integer)
 
-      found_slots = []
-      slots.sort { |x,y| (around_slot-x).abs <=> (around_slot-y).abs }.each do |slot|
-        booking = Slotter::Booking.new(slot: slot, amount: amount, duration: duration)
-        if add_booking(booking: booking, dry_run: true, check_limits: check_limits, place_restriction: place_restriction) == true
-          found_slots << slot
-        end
-        break if result_limit && found_slots.size >= result_limit
+      ordered_slots = slots.sort { |x, y| (around_slot - x).abs <=> (around_slot - y).abs }
+      ordered_slots = ordered_slots.take(1) if result_limit && 0 >= result_limit
+      starts = []
+      windows = []
+      ordered_slots.each do |slot|
+        covered = booking_slots(booking: Booking.new(slot: slot, duration: duration))
+        next if booking_error(slot: slot, amount: amount, duration: duration,
+                              booking_slots: covered, check_limits: check_limits)
+
+        starts << slot
+        windows << covered
       end
-      found_slots
+      # Use Ruby's comparison to handle fractional and arbitrarily large limits.
+      count = result_limit && (1..windows.size).bsearch { |size| size >= result_limit }
+      assignments_for(amount: amount, windows: windows, place_restriction: place_restriction,
+                      result_limit: count).map { |window, _| starts[window] }
     end
 
     def booked_ratio
@@ -248,6 +225,39 @@ module Trixer
       slot_free = slot_limit ? [0, slot_limit - amount_index[slot]].max : 999_999
       total_free = limit ? [0, limit - total].max : 999_999
       [total_free, slot_free, free_capacity_index[slot]].min
+    end
+
+    private
+
+    def booking_error(slot:, amount:, duration:, booking_slots:, check_limits:)
+      return :slot_unavailable if (slots & booking_slots).size != duration
+      return :total_limit_reached if check_limits && limit && total + amount > limit
+      return :slot_limit_reached if check_limits && slot_limit && amount_index[slot] + amount > slot_limit
+      return :out_of_capacity if booking_slots.any? { |covered_slot| free_capacity_index[covered_slot] < amount }
+    end
+
+    def assignments_for(amount:, windows:, place_restriction:, result_limit:)
+      return [] if windows.empty?
+
+      combinations = capacity_index.flat_map { |capacity, groups| capacity < amount ? [] : groups }
+      return [] if combinations.empty?
+
+      # Dense indices let Go compare membership while Ruby retains the original
+      # IDs and combination objects used by the public booking indexes.
+      places = Hash.new { |ids, id| ids[id] = ids.size }
+      slot_numbers = Hash.new { |numbers, slot| numbers[slot] = numbers.size }
+      indexed_windows = windows.map { |window| window.map { |slot| slot_numbers[slot] } }
+      occupied = slot_numbers.keys.map do |slot|
+        occupied_places_index.fetch(slot).select { |id| id }.map { |id| places[id] }
+      end
+      restricted = !!(place_restriction && place_restriction.any?)
+      allowed = restricted ? place_restriction.map { |id| places[id] } : []
+      candidates = combinations.map { |combination| combination.map { |id| places[id] } }
+
+      Native.run("assign", combinations: candidates, occupied: occupied, windows: indexed_windows,
+                 restricted: restricted, allowed: allowed, limit: result_limit || 0).map do |window, choice|
+        [window, combinations[choice]]
+      end
     end
   end
 end
